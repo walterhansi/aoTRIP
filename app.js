@@ -390,11 +390,7 @@ function openSettings() {
     } }, 'Bearbeiten freischalten');
     body.push(h('p', { class: 'small' }, 'Zum Planen braucht dieses Gerät einmal ein GitHub-Token: github.com → Settings → Developer settings → Personal access tokens → Fine-grained tokens → Generate. Nur das Repository aoTRIP wählen, Berechtigung „Contents: Read and write“.'), tok, msg, go);
   } else {
-    const pick = h('input', { type: 'file', webkitdirectory: true, multiple: true, hidden: true });
-    pick.onchange = () => importOld([...pick.files]);
     body.push(
-      h('div', { class: 'row' }, h('button', { class: 'btn', type: 'button', onclick: () => pick.click() }, 'Daten aus altem Planer übernehmen'), pick),
-      h('p', { class: 'small muted' }, 'Wähle den Ordner „data“ des alten Planers.'),
       h('div', { class: 'row' },
         h('button', { class: 'btn', type: 'button', onclick: changePassword }, 'Passwort ändern'),
         h('button', { class: 'btn', type: 'button', onclick: async () => { if (!confirm('Token von diesem Gerät entfernen? Danach kann es nur noch lesen.')) return; await C.kvDel('token'); location.reload(); } }, 'Token entfernen')));
@@ -417,31 +413,6 @@ async function changePassword() {
     await saveData();
     toast('Passwort geändert. Andere Geräte fragen neu.', 5000);
   } catch (e) { toast('Fehler: ' + e.message, 5000); }
-}
-
-// Übernahme aus dem alten lokalen Planer (Ordner data: data.json, gpx, photos)
-async function importOld(list) {
-  closeModal();
-  try {
-    const rel = (f) => f.webkitRelativePath.split('/').slice(1).join('/');
-    const map = new Map(list.map((f) => [rel(f), f]));
-    const dj = map.get('data.json');
-    if (!dj) throw new Error('In diesem Ordner liegt keine data.json. Bitte den Ordner „data“ wählen.');
-    const old = JSON.parse(await dj.text());
-    let skipped = 0, added = 0;
-    for (const e of old.entries || []) {
-      if (e.priv && e.priv.iv) { delete e.priv; skipped++; }
-      e.fields = (e.fields || []).filter((f) => { if (f.type === 'image' && /^priv\//.test(f.file || '')) { skipped++; return false; } return true; });
-      for (const p of filesOf(e)) { const f = map.get(p); if (f) await upload(p, f); }
-      const i = state.data.entries.findIndex((x) => x.id === e.id);
-      if (i >= 0) state.data.entries[i] = e; else state.data.entries.push(e);
-      added++;
-    }
-    if (old.home && !state.data.home) state.data.home = old.home;
-    await saveData();
-    toast(`${added} Einträge übernommen` + (skipped ? `, ${skipped} alte private Angaben/Bilder nicht (waren verschlüsselt)` : ''), 6000);
-    route();
-  } catch (e) { toast('Übernahme fehlgeschlagen: ' + e.message, 6000); }
 }
 
 // ------------------------------------------------------------------ Kopfzeile / Theme
