@@ -1,0 +1,5 @@
+node_modules
+*.tmp
+__pycache__
+# lesbare Planer-Daten bleiben nur auf diesem PC; veröffentlicht wird nur das Verschlüsselte in pub/
+data/

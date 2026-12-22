@@ -1,0 +1,31 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>aoTRIP</title>
+<meta name="theme-color" content="#6e6e6e">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" type="image/png" href="icons/icon-192.png">
+<link rel="apple-touch-icon" href="icons/icon-192.png">
+<link rel="stylesheet" href="leaflet/leaflet.css">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header id="top">
+  <a class="brand" href="#/" aria-label="Startseite"><span class="brand-ao">ao</span>TRIP</a>
+  <span class="grow"></span>
+  <span id="editor-actions" hidden>
+    <a class="btn small primary" href="#/edit/new">+ Neu</a>
+    <button class="btn small" id="btn-publish" type="button">Veröffentlichen</button>
+  </span>
+  <button class="icon-btn" id="btn-lock" type="button" aria-label="Passwort" title="Passwort"></button>
+  <button class="icon-btn" id="btn-theme" type="button" aria-label="Darstellung" title="Hell / Dunkel / Automatisch"></button>
+</header>
+<main id="view"></main>
+<div id="toast" role="status" aria-live="polite"></div>
+<div id="overlay" hidden></div>
+<script src="leaflet/leaflet.js"></script>
+<script type="module" src="app.js"></script>
+</body>
+</html>
