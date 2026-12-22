@@ -4,7 +4,7 @@
 // Ändert sich das Programm, ändert sich diese Datei, der Browser lädt die neue Version
 // im Hintergrund und die Seite bietet „Jetzt aktualisieren“ an.
 // Inhalte (pub/data.enc, verschlüsselte Fotos und GPX) haben einen eigenen Speicher, der Updates überlebt.
-const VERSION = 'c914c58a'; // @@VERSION@@
+const VERSION = '41c1d00a'; // @@VERSION@@
 const SHELL_CACHE = 'ar-shell-' + VERSION;
 const MEDIA_CACHE = 'ar-media';
 const SHELL = [

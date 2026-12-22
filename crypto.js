@@ -80,3 +80,19 @@ export async function clearKey() {
     tx.oncomplete = res; tx.onerror = res;
   });
 }
+
+// ---- allgemeiner Schlüssel-Wert-Speicher (Token, verschlüsselt) ----
+export async function kvPut(k, v) {
+  const d = await db();
+  await new Promise((res, rej) => { const tx = d.transaction('kv', 'readwrite'); tx.objectStore('kv').put(v, k); tx.oncomplete = res; tx.onerror = () => rej(tx.error); });
+}
+export async function kvGet(k) {
+  try {
+    const d = await db();
+    return await new Promise((res) => { const rq = d.transaction('kv').objectStore('kv').get(k); rq.onsuccess = () => res(rq.result || null); rq.onerror = () => res(null); });
+  } catch { return null; }
+}
+export async function kvDel(k) {
+  const d = await db();
+  await new Promise((res) => { const tx = d.transaction('kv', 'readwrite'); tx.objectStore('kv').delete(k); tx.oncomplete = res; tx.onerror = res; });
+}

@@ -19,7 +19,9 @@ const state = {
   data: null,
   editor: false,
   key: null,
-  enc: false,        // Gast-Ansicht: Inhalte sind verschlüsselt (pub/)
+  enc: true,         // alle Inhalte liegen verschlüsselt auf GitHub (pub/)
+  token: null,       // GitHub-Token: nur damit ist Bearbeiten freigeschaltet
+  head: null, dataSha: null, pending: {}, dirty: false, metaDirty: false,
   files: {},         // Pfad -> Name der verschlüsselten Datei
   blobs: {},         // Pfad -> entschlüsselte Blob-Adresse
   filter: { q: '', types: new Set(), status: new Set() },
@@ -74,7 +76,8 @@ async function ensureFiles(rels) {
   await Promise.all([...new Set(rels)].map(async (rel) => {
     if (state.blobs[rel] || !state.files[rel]) return;
     try {
-      const r = await fetch(`pub/f/${state.files[rel]}.bin`);
+      let r = await fetch(`pub/f/${state.files[rel]}.bin`);
+      if (!r.ok && state.token && state.head) r = await ghRaw(`pub/f/${state.files[rel]}.bin`, state.head);   // frisch gespeichert, Seite noch nicht aktualisiert
       if (!r.ok) return;
       const buf = await C.decryptBytes(state.key, await r.arrayBuffer());
       state.blobs[rel] = URL.createObjectURL(new Blob([buf], { type: MIME[rel.split('.').pop().toLowerCase()] || 'application/octet-stream' }));
@@ -106,52 +109,173 @@ function makeMap(el, { offlineNote = true } = {}) {
   return map;
 }
 
-// ------------------------------------------------------------------ Daten
-async function loadData() {
-  try {
-    const r = await fetch('data/data.json', { cache: 'no-store' });
-    if (!r.ok) throw new Error(r.status);
-    state.data = await r.json();
-  } catch {
-    state.data = { version: 1, home: DEFAULT_HOME, pin: null, entries: [] };
+// ------------------------------------------------------------------ GitHub-Speicher
+// Alles liegt verschlüsselt im Repo (pub/). Die App liest und schreibt es selbst über die GitHub-Schnittstelle.
+const REPO = 'walterhansi/aoTRIP', BRANCH = 'main';
+const apiBase = () => localStorage.getItem('ar-api') || 'https://api.github.com';
+async function gh(path, opts = {}, token = state.token) {
+  const r = await fetch(apiBase() + path, { cache: 'no-store', ...opts, headers: { Authorization: 'Bearer ' + token, Accept: 'application/vnd.github+json', ...(opts.headers || {}) } });
+  if (!r.ok) {
+    const j = await r.json().catch(() => ({}));
+    const err = new Error(j.message || 'GitHub ' + r.status); err.status = r.status; throw err;
   }
-  state.data.home = state.data.home || DEFAULT_HOME;
-  state.data.entries = state.data.entries || [];
+  return r.status === 204 ? null : r.json();
+}
+const ghRaw = (path, ref) => fetch(`${apiBase()}/repos/${REPO}/contents/${path}?ref=${ref}`, { cache: 'no-store', headers: { Authorization: 'Bearer ' + state.token, Accept: 'application/vnd.github.raw+json' } });
+const bytes64 = (bytes) => { let s = ''; for (let i = 0; i < bytes.length; i += 0x8000) s += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000)); return btoa(s); };
+const hex = (buf) => [...new Uint8Array(buf)].map((x) => x.toString(16).padStart(2, '0')).join('');
+async function getHead() { return (await gh(`/repos/${REPO}/git/ref/heads/${BRANCH}`)).object.sha; }
+async function getTree(head) {
+  const c = await gh(`/repos/${REPO}/git/commits/${head}`);
+  const t = await gh(`/repos/${REPO}/git/trees/${c.tree.sha}?recursive=1`);
+  return { treeSha: c.tree.sha, entries: new Map(t.tree.filter((x) => x.type === 'blob').map((x) => [x.path, x.sha])) };
+}
+async function verifyToken(token) {
+  try { const j = await gh(`/repos/${REPO}`, {}, token); return !!(j.permissions && j.permissions.push); } catch { return false; }
+}
+async function loadToken() {
+  const blob = await C.kvGet('token');
+  if (!blob || !state.key) return null;
+  try { return (await C.decryptJson(state.key, blob)).token || null; } catch { return null; }
+}
+async function storeToken(token) { await C.kvPut('token', await C.encryptJson(state.key, { token })); state.token = token; }
+
+// Neue oder geänderte Datei vormerken; sie wird beim nächsten Speichern verschlüsselt hochgeladen
+async function upload(rel, blob) {
+  state.pending[rel] = blob;
+  state.blobs[rel] = URL.createObjectURL(blob);
 }
 
-async function saveData() {
-  const r = await fetch('/api/data', { method: 'PUT', body: JSON.stringify(state.data) });
-  const j = await r.json();
-  if (!j.ok) throw new Error(j.error || 'Speichern fehlgeschlagen');
+let chain = Promise.resolve();
+function saveData() {
+  if (!state.token) return Promise.reject(new Error('Bearbeiten ist nicht freigeschaltet.'));
+  state.dirty = true;
+  const p = chain.then(doSync);
+  chain = p.catch(() => {});
+  return p;
+}
+async function doSync() {
+  if (!state.dirty) return;
+  const saltBytes = C.unb64(state.data.pin.salt);
+  const head = await getHead();
+  const { treeSha, entries } = await getTree(head);
+  if (head !== state.head) {
+    // Es wurde etwas committet (z. B. Programm-Update). Nur ein Konflikt, wenn die Daten selbst anders sind.
+    if (state.dataSha && entries.get('pub/data.enc') !== state.dataSha) {
+      throw new Error('Auf einem anderen Gerät wurde inzwischen gespeichert. Bitte die Seite neu laden. Deine letzte Änderung geht dabei verloren.');
+    }
+    state.head = head;
+  }
+  const mk = async (bytes) => (await gh(`/repos/${REPO}/git/blobs`, { method: 'POST', body: JSON.stringify({ content: bytes64(bytes), encoding: 'base64' }) })).sha;
+  const changes = [];
+  const files = {}, keep = new Set();
+  const rels = [...new Set(state.data.entries.flatMap(filesOf))];
+  let n = 0;
+  for (const rel of rels) {
+    if (state.pending[rel]) {
+      toast(`Speichere … Datei ${++n}`, 60000);
+      const bytes = new Uint8Array(await state.pending[rel].arrayBuffer());
+      const salted = new Uint8Array(saltBytes.length + bytes.length);
+      salted.set(saltBytes, 0); salted.set(bytes, saltBytes.length);
+      const name = hex(await crypto.subtle.digest('SHA-256', salted)).slice(0, 24);
+      files[rel] = name; keep.add(name);
+      if (!entries.has(`pub/f/${name}.bin`)) changes.push({ path: `pub/f/${name}.bin`, mode: '100644', type: 'blob', sha: await mk(await C.encryptBytes(state.key, bytes)) });
+    } else if (state.files[rel]) { files[rel] = state.files[rel]; keep.add(state.files[rel]); }
+  }
+  for (const path of entries.keys()) {
+    const m = path.match(/^pub\/f\/([0-9a-f]{24})\.bin$/);
+    if (m && !keep.has(m[1])) changes.push({ path, mode: '100644', type: 'blob', sha: null });
+  }
+  const dataCopy = JSON.parse(JSON.stringify(state.data));
+  delete dataCopy.pin;
+  const pack = new TextEncoder().encode(JSON.stringify({ data: dataCopy, files }));
+  const dataSha = await mk(await C.encryptBytes(state.key, pack));
+  changes.push({ path: 'pub/data.enc', mode: '100644', type: 'blob', sha: dataSha });
+  if (state.metaDirty || !entries.has('pub/meta.json')) changes.push({ path: 'pub/meta.json', mode: '100644', type: 'blob', sha: await mk(new TextEncoder().encode(JSON.stringify({ v: 1, pin: state.data.pin }))) });
+  const tree = await gh(`/repos/${REPO}/git/trees`, { method: 'POST', body: JSON.stringify({ base_tree: treeSha, tree: changes }) });
+  const commit = await gh(`/repos/${REPO}/git/commits`, { method: 'POST', body: JSON.stringify({ message: 'aoTRIP: Daten', tree: tree.sha, parents: [head] }) });
+  try { await gh(`/repos/${REPO}/git/refs/heads/${BRANCH}`, { method: 'PATCH', body: JSON.stringify({ sha: commit.sha, force: false }) }); }
+  catch (err) { if (err.status === 422) throw new Error('Auf einem anderen Gerät wurde inzwischen gespeichert. Bitte die Seite neu laden.'); throw err; }
+  state.head = commit.sha; state.dataSha = dataSha; state.files = files; state.pending = {};
+  state.dirty = false; state.metaDirty = false;
+  toast('Gespeichert', 1200);
 }
 
-// Gast-Ansicht: alles liegt verschlüsselt in pub/. Erst mit Passwort lesbar.
+// Gast- und Planer-Ansicht laden: Meta, Passwort, Token, Daten
 async function loadPublished() {
   state.data = { version: 1, home: DEFAULT_HOME, pin: null, entries: [] };
-  let meta;
-  try {
-    const r = await fetch('pub/meta.json', { cache: 'no-store' });
-    if (!r.ok) throw new Error(r.status);
-    meta = await r.json();
-  } catch { state.empty = true; return; }
+  const viewerOnly = new URLSearchParams(location.search).has('viewer');
+  let meta = null;
+  try { const r = await fetch('pub/meta.json', { cache: 'no-store' }); if (r.ok) meta = await r.json(); } catch { /* offline und nie geladen */ }
+  if (!meta) { await setupScreen(); return; }
   state.data.pin = meta.pin;
   await loadStoredKey();
-  for (;;) {
-    if (!state.key) await unlockScreen();
+  if (!state.key) await unlockScreen();
+  state.token = viewerOnly ? null : await loadToken();
+  let packBuf = null;
+  if (state.token) {
+    try {
+      state.head = await getHead();
+      const { entries } = await getTree(state.head);
+      state.dataSha = entries.get('pub/data.enc') || null;
+      const r = await ghRaw('pub/data.enc', state.head);
+      if (r.ok) packBuf = await r.arrayBuffer();
+      const rm = await ghRaw('pub/meta.json', state.head);
+      if (rm.ok) { const m2 = await rm.json(); state.data.pin = m2.pin; if (m2.pin.salt !== meta.pin.salt) { await C.clearKey(); location.reload(); return; } }
+    } catch { state.token = null; toast('Keine Verbindung zu GitHub: nur Lesen.', 4000); }
+  }
+  if (!packBuf) {
     try {
       const r = await fetch('pub/data.enc', { cache: 'no-store' });
-      if (r.status === 404) { state.empty = true; return; }
-      if (!r.ok) throw new Error(r.status);
-      const pack = JSON.parse(new TextDecoder().decode(await C.decryptBytes(state.key, await r.arrayBuffer())));
-      state.data = pack.data; state.data.pin = meta.pin; state.files = pack.files || {};
-      state.data.home = state.data.home || DEFAULT_HOME;
-      state.data.entries = state.data.entries || [];
-      return;
-    } catch (err) {
-      if (!navigator.onLine) { state.data.entries = []; state.offlineFail = true; return; }
-      await C.clearKey(); state.key = null;   // Schlüssel passt nicht mehr: neu fragen
-    }
+      if (r.ok) packBuf = await r.arrayBuffer();
+    } catch { /* offline */ }
   }
+  state.editor = !!state.token;
+  if (!packBuf) return;                           // noch keine Daten
+  try {
+    const pack = JSON.parse(new TextDecoder().decode(await C.decryptBytes(state.key, packBuf)));
+    const pin = state.data.pin;
+    state.data = pack.data; state.data.pin = pin; state.files = pack.files || {};
+    state.data.home = state.data.home || DEFAULT_HOME;
+    state.data.entries = state.data.entries || [];
+  } catch {
+    await C.clearKey(); state.key = null; location.reload();
+  }
+}
+
+// Erster Start: Token und Passwort festlegen, leeres Archiv anlegen
+function setupScreen() {
+  return new Promise((resolve) => {
+    $('#editor-actions').hidden = true; $('#btn-lock').hidden = true;
+    const tok = h('input', { type: 'password', autocomplete: 'off', placeholder: 'GitHub-Token (github_pat_…)', 'aria-label': 'GitHub-Token' });
+    const pw = h('input', { type: 'password', autocomplete: 'new-password', placeholder: 'Neues Passwort (mind. 10 Zeichen)', 'aria-label': 'Passwort' });
+    const pw2 = h('input', { type: 'password', autocomplete: 'new-password', placeholder: 'Passwort wiederholen', 'aria-label': 'Passwort wiederholen' });
+    const msg = h('div', { class: 'small', style: { color: '#b3261e', minHeight: '1.3rem' } });
+    const ok = h('button', { class: 'btn primary', type: 'button' }, 'Einrichten');
+    ok.onclick = async () => {
+      if (pw.value.length < 10) { msg.textContent = 'Das Passwort braucht mindestens 10 Zeichen.'; return; }
+      if (pw.value !== pw2.value) { msg.textContent = 'Die Passwörter sind verschieden.'; return; }
+      ok.disabled = true; msg.textContent = 'Prüfe …';
+      try {
+        if (!(await verifyToken(tok.value.trim()))) throw new Error('Das Token ist ungültig oder darf nicht schreiben (Contents: Read and write für aoTRIP).');
+        const salt = C.newSalt();
+        const key = await C.deriveKey(pw.value, salt);
+        state.data.pin = { salt, check: await C.encryptJson(key, { ok: 'aoreisen' }) };
+        await C.saveKey(key, salt);
+        state.key = key;
+        await storeToken(tok.value.trim());
+        state.head = await getHead();
+        state.metaDirty = true; state.editor = true;
+        await saveData();
+        $('#btn-lock').hidden = false;
+        resolve();
+      } catch (e) { msg.textContent = String(e.message || e); ok.disabled = false; }
+    };
+    $('#view').replaceChildren(h('div', { class: 'lockscreen' },
+      h('h1', {}, h('span', { class: 'brand-ao' }, 'ao'), 'TRIP'),
+      h('p', { class: 'muted' }, 'Erster Start. Hier ist noch nichts gespeichert. Lege ein Passwort fest und gib das GitHub-Token ein, mit dem diese App speichern darf.'),
+      tok, pw, pw2, msg, ok));
+  });
 }
 
 function unlockScreen() {
@@ -180,19 +304,6 @@ function unlockScreen() {
       pw, msg, ok));
     setTimeout(() => pw.focus(), 50);
   });
-}
-
-async function detectEditor() {
-  // „?viewer“ in der Adresse zeigt die Seite so, wie Gäste und das Handy sie sehen
-  if (new URLSearchParams(location.search).has('viewer')) return false;
-  try {
-    const ctl = new AbortController();
-    setTimeout(() => ctl.abort(), 1200);
-    const r = await fetch('/api/ping', { signal: ctl.signal, cache: 'no-store' });
-    if (!r.ok) return false;
-    const j = await r.json();
-    return !!j.editor;
-  } catch { return false; }
 }
 
 // ------------------------------------------------------------------ PIN
@@ -233,9 +344,9 @@ function askPin({ setup = false } = {}) {
           const salt = C.newSalt();
           const key = await C.deriveKey(pin, salt);
           state.data.pin = { salt, check: await C.encryptJson(key, { ok: 'aoreisen' }) };
-          await saveData();
           await C.saveKey(key, salt);
-          state.key = key;
+          state.key = key; state.metaDirty = true;
+          if (state.token) await storeToken(state.token);
           done(true);
         } else {
           const key = await C.deriveKey(pin, state.data.pin.salt);
@@ -254,8 +365,8 @@ function askPin({ setup = false } = {}) {
     modal([
       h('h2', {}, setup ? 'Passwort festlegen' : 'Passwort eingeben'),
       h('p', { class: 'muted small' }, setup
-        ? 'Verschlüsselt beim Veröffentlichen alles (Touren, Notizen, Karten-Strecken, Fotos). Weil die Dateien öffentlich im Netz liegen, muss das Passwort lang sein: mindestens 10 Zeichen, am besten vier zufällige Wörter. Es lässt sich nicht zurücksetzen, bitte sicher notieren.'
-        : 'Zum Verschlüsseln beim Veröffentlichen.'),
+        ? 'Verschlüsselt alles (Touren, Notizen, Strecken, Fotos). Weil die Dateien öffentlich im Netz liegen, muss das Passwort lang sein: mindestens 10 Zeichen, am besten vier zufällige Wörter. Es lässt sich nicht zurücksetzen, bitte sicher notieren.'
+        : 'Passwort eingeben.'),
       inp, inp2, msg,
       h('div', { class: 'row' }, cancel, ok),
     ]);
@@ -263,21 +374,80 @@ function askPin({ setup = false } = {}) {
   });
 }
 
-async function toggleLock() {
-  if (state.editor) {
-    if (state.data.pin && !confirm('Neues Passwort festlegen? Das alte gilt dann nicht mehr, alle Geräte müssen das neue eingeben, und beim nächsten Veröffentlichen wird alles neu verschlüsselt.')) return;
-    if (await askPin({ setup: true })) toast('Passwort gesetzt. Wirkt ab dem nächsten Veröffentlichen.', 4000);
-    return;
+async function toggleLock() { openSettings(); }
+
+function openSettings() {
+  const body = [h('h2', {}, 'aoTRIP')];
+  const close = h('button', { class: 'btn', type: 'button', onclick: closeModal }, 'Schließen');
+  body.push(h('p', { class: 'small muted' }, state.editor ? 'Bearbeiten ist auf diesem Gerät freigeschaltet.' : 'Dieses Gerät kann nur lesen.'));
+  if (!state.editor) {
+    const tok = h('input', { type: 'password', autocomplete: 'off', placeholder: 'GitHub-Token (github_pat_…)' });
+    const msg = h('div', { class: 'small', style: { color: '#b3261e', minHeight: '1.2rem' } });
+    const go = h('button', { class: 'btn primary', type: 'button', onclick: async () => {
+      msg.textContent = 'Prüfe …';
+      if (!(await verifyToken(tok.value.trim()))) { msg.textContent = 'Token ungültig oder ohne Schreibrecht (Contents: Read and write).'; return; }
+      await storeToken(tok.value.trim()); location.reload();
+    } }, 'Bearbeiten freischalten');
+    body.push(h('p', { class: 'small' }, 'Zum Planen braucht dieses Gerät einmal ein GitHub-Token: github.com → Settings → Developer settings → Personal access tokens → Fine-grained tokens → Generate. Nur das Repository aoTRIP wählen, Berechtigung „Contents: Read and write“.'), tok, msg, go);
+  } else {
+    const pick = h('input', { type: 'file', webkitdirectory: true, multiple: true, hidden: true });
+    pick.onchange = () => importOld([...pick.files]);
+    body.push(
+      h('div', { class: 'row' }, h('button', { class: 'btn', type: 'button', onclick: () => pick.click() }, 'Daten aus altem Planer übernehmen'), pick),
+      h('p', { class: 'small muted' }, 'Wähle den Ordner „data“ des alten Planers.'),
+      h('div', { class: 'row' },
+        h('button', { class: 'btn', type: 'button', onclick: changePassword }, 'Passwort ändern'),
+        h('button', { class: 'btn', type: 'button', onclick: async () => { if (!confirm('Token von diesem Gerät entfernen? Danach kann es nur noch lesen.')) return; await C.kvDel('token'); location.reload(); } }, 'Token entfernen')));
   }
-  await C.clearKey();
-  state.key = null;
-  location.reload();
+  body.push(h('div', { class: 'row', style: { marginTop: '.8rem' } },
+    h('button', { class: 'btn', type: 'button', onclick: async () => { await C.clearKey(); state.key = null; location.reload(); } }, '🔒 Sperren'), close));
+  modal(body);
+}
+
+async function changePassword() {
+  if (state.dirty) { toast('Erst speichern, dann das Passwort ändern.'); return; }
+  closeModal();
+  try {
+    toast('Entschlüssele Dateien …', 60000);
+    const rels = [...new Set(state.data.entries.flatMap(filesOf))];
+    await ensureFiles(rels);
+    for (const rel of rels) { if (state.blobs[rel]) state.pending[rel] = await (await fetch(state.blobs[rel])).blob(); }
+    const oldFiles = state.files; state.files = {};
+    if (!(await askPin({ setup: true }))) { state.files = oldFiles; state.pending = {}; return; }
+    await saveData();
+    toast('Passwort geändert. Andere Geräte fragen neu.', 5000);
+  } catch (e) { toast('Fehler: ' + e.message, 5000); }
+}
+
+// Übernahme aus dem alten lokalen Planer (Ordner data: data.json, gpx, photos)
+async function importOld(list) {
+  closeModal();
+  try {
+    const rel = (f) => f.webkitRelativePath.split('/').slice(1).join('/');
+    const map = new Map(list.map((f) => [rel(f), f]));
+    const dj = map.get('data.json');
+    if (!dj) throw new Error('In diesem Ordner liegt keine data.json. Bitte den Ordner „data“ wählen.');
+    const old = JSON.parse(await dj.text());
+    let skipped = 0, added = 0;
+    for (const e of old.entries || []) {
+      if (e.priv && e.priv.iv) { delete e.priv; skipped++; }
+      e.fields = (e.fields || []).filter((f) => { if (f.type === 'image' && /^priv\//.test(f.file || '')) { skipped++; return false; } return true; });
+      for (const p of filesOf(e)) { const f = map.get(p); if (f) await upload(p, f); }
+      const i = state.data.entries.findIndex((x) => x.id === e.id);
+      if (i >= 0) state.data.entries[i] = e; else state.data.entries.push(e);
+      added++;
+    }
+    if (old.home && !state.data.home) state.data.home = old.home;
+    await saveData();
+    toast(`${added} Einträge übernommen` + (skipped ? `, ${skipped} alte private Angaben/Bilder nicht (waren verschlüsselt)` : ''), 6000);
+    route();
+  } catch (e) { toast('Übernahme fehlgeschlagen: ' + e.message, 6000); }
 }
 
 // ------------------------------------------------------------------ Kopfzeile / Theme
 function refreshHeader() {
-  $('#btn-lock').textContent = state.editor ? '🔑' : '🔒';
-  $('#btn-lock').title = state.editor ? 'Passwort für die Veröffentlichung festlegen oder ändern' : 'Sperren (Passwort wird wieder gefragt)';
+  $('#btn-lock').textContent = '⚙';
+  $('#btn-lock').title = 'Einstellungen';
   const t = localStorage.getItem('ar-theme') || 'auto';
   $('#btn-theme').textContent = { auto: '◐', light: '☀', dark: '☾' }[t];
   document.documentElement.dataset.theme = t === 'auto' ? '' : t;
@@ -291,61 +461,6 @@ function cycleTheme() {
   localStorage.setItem('ar-theme', order[(order.indexOf(cur) + 1) % 3]);
   refreshHeader();
   toast({ auto: 'Darstellung: automatisch', light: 'Darstellung: hell', dark: 'Darstellung: dunkel' }[localStorage.getItem('ar-theme')]);
-}
-
-const hex = (buf) => [...new Uint8Array(buf)].map((x) => x.toString(16).padStart(2, '0')).join('');
-async function pubPut(name, bytes) {
-  const r = await fetch('/api/pub?name=' + encodeURIComponent(name), { method: 'POST', body: bytes });
-  const j = await r.json().catch(() => ({}));
-  if (!j.ok) throw new Error(j.error || 'Ablegen fehlgeschlagen: ' + name);
-}
-// Alles verschlüsseln und in pub/ ablegen. Der Server sieht nie das Passwort.
-async function pushEncrypted() {
-  const saltBytes = C.unb64(state.data.pin.salt);
-  const have = new Set((await (await fetch('/api/publist', { cache: 'no-store' })).json()).names || []);
-  const rels = [...new Set(state.data.entries.flatMap(filesOf))];
-  const files = {}, keep = [];
-  let n = 0;
-  for (const rel of rels) {
-    toast(`Verschlüssele ${++n} von ${rels.length} Dateien …`, 60000);
-    const r = await fetch('data/' + rel, { cache: 'no-store' });
-    if (!r.ok) continue;                                  // Datei fehlt: Eintrag bleibt ohne sie
-    const bytes = new Uint8Array(await r.arrayBuffer());
-    const salted = new Uint8Array(saltBytes.length + bytes.length);
-    salted.set(saltBytes, 0); salted.set(bytes, saltBytes.length);
-    const name = hex(await crypto.subtle.digest('SHA-256', salted)).slice(0, 24);
-    files[rel] = name; keep.push(name);
-    if (!have.has(name)) await pubPut(`f/${name}.bin`, await C.encryptBytes(state.key, bytes));
-  }
-  const dataCopy = JSON.parse(JSON.stringify(state.data));
-  delete dataCopy.pin;
-  const pack = new TextEncoder().encode(JSON.stringify({ data: dataCopy, files }));
-  await pubPut('data.enc', await C.encryptBytes(state.key, pack));
-  await pubPut('meta.json', new TextEncoder().encode(JSON.stringify({ v: 1, pin: state.data.pin })));
-  const fin = await (await fetch('/api/pubfinish', { method: 'POST', body: JSON.stringify({ keep }) })).json();
-  if (!fin.ok) throw new Error(fin.error || 'Aufräumen fehlgeschlagen');
-  toast('Verschlüsselt', 1500);
-}
-
-async function publish() {
-  const btn = $('#btn-publish');
-  btn.disabled = true;
-  try {
-    if (!state.data.pin) { if (!(await askPin({ setup: true }))) return; }
-    else if (!state.key) { if (!(await askPin())) return; }
-    await pushEncrypted();
-    const r = await fetch('/api/publish', { method: 'POST' });
-    const j = await r.json();
-    modal([
-      h('h2', {}, j.ok ? 'Veröffentlicht' : 'Das hat nicht geklappt'),
-      h('p', { class: 'muted small' }, j.ok
-        ? 'Alles ist verschlüsselt hochgeladen. Die Seite ist in ein bis zwei Minuten online.' + (j.programm_neu ? ' Das Programm hat sich geändert: Auf dem Handy erscheint beim nächsten Öffnen der Hinweis „Jetzt aktualisieren“ (Version ' + j.version + ').' : ' Nur Inhalte geändert, das Handy holt sie beim nächsten Öffnen von selbst.')
-        : (j.error || '')),
-      j.log ? h('pre', {}, j.log) : null,
-      h('div', { class: 'row' }, h('button', { class: 'btn primary', type: 'button', onclick: closeModal }, 'Schließen')),
-    ]);
-  } catch (e) { toast('Fehler: ' + e.message, 5000); }
-  finally { btn.disabled = false; }
 }
 
 // ------------------------------------------------------------------ Eintrags-Auswertung
@@ -378,6 +493,7 @@ function entryStats(e) {
 async function privateOf(e) {
   return e.priv ? { ...e.priv } : null;
 }
+
 
 // ------------------------------------------------------------------ Startseite
 function matches(e) {
@@ -425,7 +541,7 @@ function renderHome() {
   const mapbox = h('div', { class: 'mapbox' });
   const cards = h('div', { class: 'cards' });
   const count = h('div', { class: 'count' });
-  const verText = () => (state.version ? `Version ${state.version.version} · ${state.version.built}` : (state.editor ? 'Entwicklungsstand (lokal)' : 'Version unbekannt'));
+  const verText = () => (state.version ? `Version ${state.version.version} · ${state.version.built}` : 'Version unbekannt');
   const verSpan = h('span', {}, verText());
   const footer = h('div', { class: 'footer small muted' }, 'aoTRIP · ', verSpan, ' · ',
     h('button', { class: 'linkbtn', type: 'button', onclick: async () => { await loadVersion(); verSpan.textContent = verText(); checkForUpdate(true); } }, 'Nach Update suchen'));
@@ -901,12 +1017,6 @@ async function resizeImage(file, max = 1600) {
   return new Promise((res) => cv.toBlob(res, 'image/jpeg', 0.82));
 }
 
-async function upload(rel, blob) {
-  const r = await fetch('/api/upload?path=' + encodeURIComponent(rel), { method: 'POST', body: blob });
-  const j = await r.json();
-  if (!j.ok) throw new Error(j.error || 'Upload fehlgeschlagen');
-}
-
 async function calcDrive(e) {
   const p = startPoint(e);
   if (!p) throw new Error('Erst einen Ort wählen oder eine GPX-Strecke hinzufügen.');
@@ -931,6 +1041,7 @@ async function renderEdit(id) {
   e.linkedTours = e.linkedTours || [];
   e.tourLinks = e.tourLinks || [];
   e.months = e.months || []; e.photos = e.photos || []; e.tracks = e.tracks || []; e.links = e.links || []; e.checklist = e.checklist || [];
+  await ensureFiles(filesOf(e));
   let priv = (await privateOf(e)) || {};
   let privTouched = false;
   const root = h('div', { class: 'edit' });
@@ -957,9 +1068,9 @@ async function renderEdit(id) {
     if (src instanceof Blob) blob = src;
     else if (src.startsWith('data:')) blob = await (await fetch(src)).blob();
     else {
-      const r = await fetch('/api/fetch?url=' + encodeURIComponent(src), { method: 'POST' });
-      if (!r.ok) { const j = await r.json().catch(() => ({})); throw new Error(j.error || 'Bild konnte nicht geladen werden'); }
-      blob = await r.blob();
+      blob = null;
+      try { const r = await fetch(src, { mode: 'cors' }); if (r.ok) { const b = await r.blob(); if (b.type.startsWith('image/')) blob = b; } } catch { /* Seite sperrt */ }
+      if (!blob) throw new Error('Diese Seite erlaubt kein direktes Laden des Bildes. Bitte das Bild speichern und hier als Datei hineinziehen oder über „+ Bild“ hinzufügen.');
     }
     const jpeg = await resizeImage(blob);
     const rel = `photos/${e.id}-${rid()}.jpg`;
@@ -1412,11 +1523,6 @@ async function loadVersion() {
 
 async function setupServiceWorker() {
   if (!('serviceWorker' in navigator)) return;
-  if (state.editor) {
-    const regs = await navigator.serviceWorker.getRegistrations();
-    regs.forEach((r) => r.unregister());
-    return;
-  }
   const hadController = !!navigator.serviceWorker.controller;
   let ignoreClaim = !hadController;            // erste Installation übernimmt die Seite: kein Neuladen
   navigator.serviceWorker.addEventListener('controllerchange', () => {
@@ -1444,14 +1550,12 @@ async function setupServiceWorker() {
 
 // ------------------------------------------------------------------ Start
 async function main() {
-  state.editor = await detectEditor();
-  state.enc = !state.editor;
-  if (state.editor) { await loadData(); await loadStoredKey(); } else await loadPublished();
+  await loadPublished();
   loadVersion();
   refreshHeader();
   $('#btn-lock').onclick = toggleLock;
   $('#btn-theme').onclick = cycleTheme;
-  $('#btn-publish').onclick = publish;
+  window.addEventListener('beforeunload', (ev) => { if (state.dirty) { ev.preventDefault(); ev.returnValue = ''; } });
   window.addEventListener('hashchange', route);
   window.addEventListener('keydown', (ev) => { if (ev.key === 'Escape') closeModal(); });
   route();

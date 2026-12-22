@@ -78,3 +78,14 @@ Entscheidung von Alfi: ganze App per Passwort geschützt, Trennung öffentlich/p
 - Gast-Ansicht (Handy/GitHub Pages, auch `?viewer`): Sperrbildschirm, Passwort einmal je Gerät (Schlüssel nicht auslesbar in IndexedDB), lädt `pub/data.enc`, entschlüsselt Dateien erst bei Bedarf (`ensureFiles`, Blob-URLs). Offline-Speicher cached die verschlüsselten Dateien. 🔒 = sperren.
 - Backup: GitHub hält nur noch die verschlüsselte Fassung. Die lesbare Sicherung ist der Ordner `data/` am PC (bitte selbst sichern, z. B. OneDrive/USB).
 - Git-Verlauf wurde am 22.12.2026 neu begonnen (Orphan-Commit, Force-Push), damit die früher unverschlüsselt veröffentlichten Daten nicht mehr im Branch stehen.
+
+## NEUE ARCHITEKTUR (22.12.2026) – ersetzt Planer-Server, Veröffentlichen-Knopf und data/
+Alfi will die installierte PWA selbst zum Planen nutzen; der lokale Python-Planer (server.py, start-aoTRIP.bat, Desktop-Verknüpfung) ist gelöscht. Frühere Abschnitte zu Planer-Server/Veröffentlichen/priv-PIN sind überholt.
+- Speicher: nur das Repo walterhansi/aoTRIP, Ordner `pub/` (verschlüsselt: `meta.json`, `data.enc`, `f/<24hex>.bin`). Die App liest/schreibt per GitHub-API (Git-Data-API: Blobs, Tree, Commit, Ref-Update ohne Force) – siehe `doSync()` in app.js. Jede Speicherung = ein Commit „aoTRIP: Daten“, Pages aktualisiert nach 1–2 Min für Gäste.
+- Bearbeiten ist freigeschaltet, wenn auf dem Gerät ein GitHub-Token liegt (fine-grained, nur Repo aoTRIP, Contents Read/Write). Token liegt mit dem Passwort-Schlüssel verschlüsselt in IndexedDB (`kv/token`). Ohne Token: nur Lesen (`state.editor=false`). `?viewer` erzwingt Lesen.
+- Mit Token liest die App Daten direkt über die API (frisch, kein Pages-Verzug), sonst über `pub/…` (Service Worker network-first). Konflikt (anderes Gerät hat gespeichert) → Fehlermeldung, Seite neu laden.
+- Neue Dateien (GPX, Fotos) bleiben bis zum Speichern in `state.pending` (Blob-URLs), Namen = SHA-256(Salt+Inhalt). Orphans werden beim Speichern aus dem Tree gelöscht.
+- Erster Start (kein `pub/meta.json`): `setupScreen()` fragt Token + neues Passwort (≥10 Zeichen). Einstellungen (⚙): Token setzen/entfernen, Passwort ändern (verschlüsselt alle Dateien neu), Import aus altem Planer (Ordner `data`; alte PIN-private Daten gehen verloren), Sperren.
+- Bilder per URL ziehen: Browser darf nur laden, wenn die Quelle CORS erlaubt; sonst Hinweis (Bild speichern und als Datei ziehen). Keine Server-Hilfe mehr.
+- Programm-Updates (durch Claude): `python tools/stamp.py`, dann git commit + push. Die App meldet „Jetzt aktualisieren“.
+- Testen: Mock-GitHub-Server im Scratchpad (`mockgh.py`, localStorage `ar-api` = lokale Mock-Adresse, Test-Token `test-token`), nie echtes Token verwenden.
