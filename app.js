@@ -1011,7 +1011,8 @@ function rideDialog(e, r) {
     try {
       const ride = r || { id: rid() };
       Object.assign(ride, { date: dateIn.value, rating: +rate.value, note: note.value.trim() });
-      if (isNew) (e.rides = e.rides || []).push(ride);
+      if (isNew) (e.rides = e.rides || []).push(ride)
+      if (isNew) e.status = 'erledigt';
       e.tracks = (e.tracks || []).filter((t) => !drop.has(t));
       let n = rideTracks(e, ride).length;
       for (const f of files) {
