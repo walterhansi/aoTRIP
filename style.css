@@ -366,3 +366,5 @@ a { text-decoration-thickness: 1px; text-underline-offset: 2px; }
 .ride-h { display: flex; flex-wrap: wrap; gap: .3rem .8rem; align-items: baseline; }
 .ride-n { margin: .3rem 0; white-space: pre-wrap; }
 .ride .row { gap: .4rem; margin-top: .3rem; }
+.btn.gefahren { background: #8a8a8a; color: #fff; border-color: #8a8a8a; font-weight: 700; }
+.btn.gefahren.done { background: #2e8b57; border-color: #2e8b57; color: #fff; }

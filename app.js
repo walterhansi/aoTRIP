@@ -1037,7 +1037,7 @@ function rideDialog(e, r) {
       e.updated = Date.now(); await saveData(); closeModal(); toast('Fahrt gelöscht', 1800); renderDetail(e.id);
     } catch (err) { msg.textContent = 'Fehlgeschlagen: ' + err.message; }
   } }, 'Löschen') : null;
-  modal([h('h2', {}, isNew ? '✓ Gefahren' : 'Fahrt ändern'),
+  modal([h('h2', {}, isNew ? 'Fahrt eintragen' : 'Fahrt ändern'),
     lab('Datum', dateIn), lab('Bewertung', rate), lab('Kommentar', note),
     h('div', { class: 'fld' }, h('label', {}, 'Gefahrener Weg (GPX, auch mehrere)'), trkBox,
       h('div', { class: 'row' }, h('button', { class: 'btn small', type: 'button', onclick: () => gpx.click() }, '+ GPX-Datei'), gpx)),
@@ -1071,7 +1071,7 @@ function ridesBlock(e) {
   const years = new Set(list.filter((r) => r.date).map((r) => r.date.slice(0, 4))).size;
   return h('div', { class: 'block rides' },
     h('div', { class: 'ride-top' }, h('h2', {}, list.length ? `Fahrten (${list.length}${years > 1 ? ' in ' + years + ' Jahren' : ''})` : 'Fahrten'),
-      state.editor ? h('button', { class: 'btn primary', type: 'button', onclick: () => rideDialog(e, null) }, '✓ Gefahren') : null),
+      state.editor ? h('button', { class: 'btn gefahren' + (list.length ? ' done' : ''), type: 'button', title: list.length ? 'Weitere Fahrt eintragen' : 'Fahrt eintragen', onclick: () => rideDialog(e, null) }, list.length ? '✓ Gefahren' : 'Gefahren') : null),
     list.length ? rows : h('p', { class: 'muted small' }, 'Noch keine Fahrt eingetragen.'));
 }
 
