@@ -238,6 +238,7 @@ async function loadPublished() {
     state.data = pack.data; state.data.pin = pin; state.files = pack.files || {};
     state.data.home = state.data.home || DEFAULT_HOME;
     state.data.entries = state.data.entries || [];
+    state.data.entries.forEach(migrateRides);
   } catch {
     await C.clearKey(); state.key = null; location.reload();
   }
@@ -775,6 +776,8 @@ async function renderDetail(id) {
       e.drive ? stat('Anfahrt ab ' + state.data.home.name, fmtDrive(e.drive.min) + ' · ' + e.drive.km + ' km') : null));
   }
 
+  { const rb = e.type !== 'reiseziel' ? ridesBlock(e) : null; if (rb) kids.push(rb); }
+
   if (e.photos && e.photos.length) {
     kids.push(h('div', { class: 'photos' }, e.photos.map((p) =>
       h('img', { src: dataUrl(p.file), alt: p.caption || e.title, loading: 'lazy', onclick: () => showPhoto(dataUrl(p.file)) }))));
@@ -945,19 +948,131 @@ async function renderDetail(id) {
       h('p', { class: 'small muted' }, 'Die Haken werden nur auf diesem Gerät gemerkt.')));
   }
 
-  // Nachher
-  if (e.status === 'erledigt' && e.done && (e.done.date || e.done.rating || e.done.note)) {
-    kids.push(h('div', { class: 'block' }, h('h2', {}, 'Gefahren / gegangen'),
-      e.done.date ? h('p', {}, fmtDate(e.done.date)) : null,
-      e.done.rating ? h('p', { class: 'stars', 'aria-label': e.done.rating + ' von 5 Sternen' }, '★'.repeat(e.done.rating) + '☆'.repeat(5 - e.done.rating)) : null,
-      e.done.note ? h('p', {}, e.done.note) : null));
-  }
-
   const isMap = (k) => k && k.classList && k.classList.contains('dmap');
   const mapKids = kids.filter(isMap), restKids = kids.filter((k) => !isMap(k));
   view.replaceChildren(h('div', { class: 'detail' + (mapKids.length ? ' split' : '') },
     h('div', { class: 'dl' }, restKids), mapKids.length ? h('div', { class: 'dr' }, mapKids) : null));
   window.scrollTo(0, 0);
+}
+
+// ------------------------------------------------------------------ Fahrten (Historie)
+// e.rides = [{id, date, rating, note}]; gefahrene Tracks hängen über t.ride an einer Fahrt.
+function migrateRides(e) {
+  if (e.rides) return;
+  e.rides = [];
+  const d = e.done, gt = (e.tracks || []).filter((t) => t.kind === 'gefahren');
+  if ((d && (d.date || d.rating || d.note)) || gt.length) {
+    const r = { id: rid(), date: (d && d.date) || '', rating: (d && d.rating) || 0, note: (d && d.note) || '' };
+    e.rides.push(r); gt.forEach((t) => { t.ride = r.id; });
+  }
+  delete e.done;
+}
+const todayIso = () => { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; };
+const fmtShortDate = (s) => (s ? new Date(s + 'T12:00:00').toLocaleDateString('de-DE', { day: '2-digit', month: '2-digit', year: 'numeric' }) : '');
+const ridesSorted = (e) => (e.rides || []).slice().sort((a, b) => (b.date || '').localeCompare(a.date || ''));
+const rideTracks = (e, r) => (e.tracks || []).filter((t) => t.ride === r.id);
+
+// Dialog: neue Fahrt eintragen oder eine vorhandene ändern (Datum, Bewertung, Kommentar, gefahrene GPX-Tracks)
+function rideDialog(e, r) {
+  const isNew = !r;
+  const dateIn = h('input', { type: 'date' });
+  dateIn.value = r ? r.date : todayIso();
+  const rate = h('select', {}, h('option', { value: '0' }, '–'), [1, 2, 3, 4, 5].map((n) => h('option', { value: String(n), selected: !!r && r.rating === n }, '★'.repeat(n))));
+  const note = h('textarea', { placeholder: 'Wie war es?' });
+  note.value = r ? r.note || '' : '';
+  const files = [];
+  const drop = new Set();
+  let dateTouched = !isNew;
+  dateIn.oninput = () => { dateTouched = true; };
+  const msg = h('div', { class: 'small', style: { color: '#b3261e', minHeight: '1.2rem' } });
+  const trkBox = h('div', { class: 'small' });
+  const drawTracks = () => {
+    const have = r ? rideTracks(e, r).filter((t) => !drop.has(t)) : [];
+    trkBox.replaceChildren(
+      ...have.map((t) => h('div', { class: 'row', style: { alignItems: 'center', marginTop: '.3rem' } }, h('span', {}, `${t.name || 'Track'} · ${num(t.km, 1)} km`),
+        h('button', { class: 'btn small danger', type: 'button', onclick: () => { drop.add(t); drawTracks(); } }, '✕'))),
+      ...files.map((f, i) => h('div', { class: 'row', style: { alignItems: 'center', marginTop: '.3rem' } }, h('span', {}, '＋ ' + f.name),
+        h('button', { class: 'btn small danger', type: 'button', onclick: () => { files.splice(i, 1); drawTracks(); } }, '✕'))));
+  };
+  drawTracks();
+  const gpx = h('input', { type: 'file', accept: '.gpx,application/gpx+xml', multiple: true, hidden: true });
+  gpx.onchange = async () => {
+    for (const f of [...gpx.files]) {
+      files.push(f);
+      if (!dateTouched) { try { const m = /<time>\s*(\d{4}-\d{2}-\d{2})/.exec(await f.text()); if (m) dateIn.value = m[1]; } catch { /* Datum bleibt */ } }
+    }
+    gpx.value = ''; drawTracks();
+  };
+  const lab = (t, el) => h('div', { class: 'fld' }, h('label', {}, t), el);
+  const save = h('button', { class: 'btn primary', type: 'button' }, 'Speichern');
+  save.onclick = async () => {
+    if (!dateIn.value) { msg.textContent = 'Bitte ein Datum wählen.'; return; }
+    save.disabled = true; msg.textContent = 'Speichere …';
+    try {
+      const ride = r || { id: rid() };
+      Object.assign(ride, { date: dateIn.value, rating: +rate.value, note: note.value.trim() });
+      if (isNew) (e.rides = e.rides || []).push(ride);
+      e.tracks = (e.tracks || []).filter((t) => !drop.has(t));
+      let n = rideTracks(e, ride).length;
+      for (const f of files) {
+        const text = await f.text();
+        const g = parseGpx(text);
+        const rel = `gpx/${e.id}-${rid()}.gpx`;
+        await upload(rel, new Blob([text], { type: 'application/gpx+xml' }));
+        const { name, ...stats } = g;
+        n++;
+        e.tracks.push({ id: rid(), name: `Gefahren ${fmtShortDate(ride.date)}` + (n > 1 ? ` (${n})` : ''), kind: 'gefahren', ride: ride.id, file: rel, ...stats });
+      }
+      e.updated = Date.now();
+      await saveData();
+      closeModal(); toast('Fahrt gespeichert', 1800);
+      renderDetail(e.id);
+    } catch (err) { save.disabled = false; msg.textContent = 'Fehlgeschlagen: ' + err.message; }
+  };
+  const del = r ? h('button', { class: 'btn danger', type: 'button', onclick: async () => {
+    if (!confirm('Diese Fahrt mit ihren gefahrenen Tracks löschen?')) return;
+    try {
+      e.rides = e.rides.filter((x) => x !== r);
+      e.tracks = (e.tracks || []).filter((t) => t.ride !== r.id);
+      e.updated = Date.now(); await saveData(); closeModal(); toast('Fahrt gelöscht', 1800); renderDetail(e.id);
+    } catch (err) { msg.textContent = 'Fehlgeschlagen: ' + err.message; }
+  } }, 'Löschen') : null;
+  modal([h('h2', {}, isNew ? '✓ Gefahren' : 'Fahrt ändern'),
+    lab('Datum', dateIn), lab('Bewertung', rate), lab('Kommentar', note),
+    h('div', { class: 'fld' }, h('label', {}, 'Gefahrener Weg (GPX, auch mehrere)'), trkBox,
+      h('div', { class: 'row' }, h('button', { class: 'btn small', type: 'button', onclick: () => gpx.click() }, '+ GPX-Datei'), gpx)),
+    msg, h('div', { class: 'row' }, save, h('button', { class: 'btn', type: 'button', onclick: closeModal }, 'Abbrechen'), del)]);
+}
+
+// Historie im Detail: neueste zuerst; „Gefahren“-Knopf nur im Planer
+function ridesBlock(e) {
+  const list = ridesSorted(e);
+  if (!list.length && !state.editor) return null;
+  const goMap = (t) => {
+    const i = (e.tracks || []).indexOf(t);
+    const b = document.querySelectorAll('.tabs button')[i];
+    if (b) b.click();
+    const m = document.querySelector('.dmap'); if (m) m.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+  };
+  const rows = list.map((r) => {
+    const ts = rideTracks(e, r);
+    const km = ts.reduce((a, t) => a + (t.km || 0), 0);
+    return h('div', { class: 'ride' },
+      h('div', { class: 'ride-h' },
+        h('b', {}, r.date ? fmtDate(r.date) : 'Ohne Datum'),
+        r.rating ? h('span', { class: 'stars', 'aria-label': r.rating + ' von 5 Sternen' }, '★'.repeat(r.rating) + '☆'.repeat(5 - r.rating)) : null,
+        km ? h('span', { class: 'muted small' }, num(km, 1) + ' km') : null),
+      r.note ? h('p', { class: 'ride-n' }, r.note) : null,
+      h('div', { class: 'row' },
+        ...ts.map((t) => h('button', { class: 'btn small', type: 'button', onclick: () => goMap(t) }, '↯ ' + (ts.length > 1 ? (t.name || 'Track') : 'Auf Karte'))),
+        state.editor ? h('button', { class: 'btn small', type: 'button', onclick: () => rideDialog(e, r) }, 'Ändern') : null,
+        state.editor && !ts.length ? h('button', { class: 'btn small', type: 'button', onclick: () => rideDialog(e, r) }, '+ Track nachtragen') : null));
+  });
+  const years = new Set(list.filter((r) => r.date).map((r) => r.date.slice(0, 4))).size;
+  return h('div', { class: 'block rides' },
+    h('div', { class: 'ride-top' }, h('h2', {}, list.length ? `Fahrten (${list.length}${years > 1 ? ' in ' + years + ' Jahren' : ''})` : 'Fahrten'),
+      state.editor ? h('button', { class: 'btn primary', type: 'button', onclick: () => rideDialog(e, null) }, '✓ Gefahren') : null),
+    list.length ? rows : h('p', { class: 'muted small' }, 'Noch keine Fahrt eingetragen.'));
 }
 
 function showPhoto(src) {
@@ -969,7 +1084,7 @@ function showPhoto(src) {
 
 // ------------------------------------------------------------------ Editor
 function newEntry() {
-  return { id: 't' + Date.now().toString(36), title: '', type: 'rennrad', status: 'idee', summary: '', notes: '', months: [], links: [], checklist: [], photos: [], tracks: [], drive: null, stay: null, done: { date: '', rating: 0, note: '' }, updated: Date.now() };
+  return { id: 't' + Date.now().toString(36), title: '', type: 'rennrad', status: 'idee', summary: '', notes: '', months: [], links: [], checklist: [], photos: [], tracks: [], drive: null, stay: null, rides: [], updated: Date.now() };
 }
 
 async function resizeImage(file, max = 1600) {
@@ -1007,7 +1122,7 @@ async function renderEdit(id) {
   const orig = isNew ? null : byId(id);
   if (!isNew && !orig) { location.hash = '#/'; return; }
   const e = isNew ? newEntry() : structuredClone(orig);
-  e.done = e.done || { date: '', rating: 0, note: '' };
+  migrateRides(e);
   e.fields = e.fields || [];
   e.linkedTours = e.linkedTours || [];
   e.tourLinks = e.tourLinks || [];
@@ -1124,9 +1239,8 @@ async function renderEdit(id) {
   function draw() {
     const scroll = window.scrollY;
     destroyMaps();
-    const doneBox = h('div', { class: 'section', hidden: e.status !== 'erledigt' });
     const statusSel = h('select', {}, Object.entries(STATUS).map(([k, v]) => h('option', { value: k, selected: e.status === k }, v)));
-    statusSel.onchange = () => { e.status = statusSel.value; doneBox.hidden = e.status !== 'erledigt'; };
+    statusSel.onchange = () => { e.status = statusSel.value; };
     const typeSel = h('select', {}, Object.entries(TYPES).map(([k, v]) => h('option', { value: k, selected: e.type === k }, v.label)));
     typeSel.onchange = () => { e.type = typeSel.value; draw(); };
 
@@ -1177,8 +1291,6 @@ async function renderEdit(id) {
 
     // Strecken
     const isZiel = e.type === 'reiseziel';
-    const kindSel = h('select', {}, h('option', { value: 'plan', selected: trackOpts.kind === 'plan' }, 'Geplante Strecke'), h('option', { value: 'gefahren', selected: trackOpts.kind === 'gefahren' }, 'Tatsächlich gefahren / gegangen'));
-    kindSel.onchange = () => { trackOpts.kind = kindSel.value; };
     const tourTypeSel = h('select', {}, Object.entries(TYPES).filter(([k]) => k !== 'reiseziel').map(([k, v]) => h('option', { value: k, selected: trackOpts.type === k }, v.label)));
     tourTypeSel.onchange = () => { trackOpts.type = tourTypeSel.value; };
     const gpxInput = h('input', { type: 'file', accept: '.gpx,application/gpx+xml', multiple: true });
@@ -1195,7 +1307,6 @@ async function renderEdit(id) {
       return h('div', { class: 'trk' }, nm, tsel,
         h('div', { class: 'small muted' }, `${isZiel ? '' : (t.kind === 'gefahren' ? 'Gefahren · ' : 'Geplant · ')}${num(t.km, 1)} km` + (t.up != null ? ` · ↑ ${num(t.up)} m ↓ ${num(t.down)} m` : ' · ohne Höhen')),
         h('div', { class: 'row' },
-          isZiel ? null : h('button', { class: 'btn small', type: 'button', onclick: () => { t.kind = t.kind === 'gefahren' ? 'plan' : 'gefahren'; draw(); } }, t.kind === 'gefahren' ? 'Als Plan markieren' : 'Als gefahren markieren'),
           h('button', { class: 'btn small danger', type: 'button', onclick: () => { e.tracks.splice(i, 1); draw(); } }, 'Entfernen')));
     });
     // Links zu Touren auf anderen Seiten (Komoot u. ä.) im Tourenvorrat
@@ -1350,14 +1461,6 @@ const driveInfo = h('div', { class: 'small' }, e.drive ? `Anfahrt ab ${state.dat
       h('div', { class: 'row', style: { marginTop: '.6rem' } }, addBtn('text', '+ Text'), addBtn('list', '+ Liste'), addBtn('link', '+ Link'),
         h('button', { class: 'btn small', type: 'button', onclick: () => imgPick.click() }, '+ Bild'), imgPick));
 
-    // Nachher
-    const doneDate = bind(h('input', { type: 'date' }), () => e.done.date, (v) => { e.done.date = v; });
-    const rate = h('select', {}, h('option', { value: '0' }, '–'), [1, 2, 3, 4, 5].map((n) => h('option', { value: String(n), selected: e.done.rating === n }, '★'.repeat(n))));
-    rate.onchange = () => { e.done.rating = +rate.value; };
-    doneBox.append(h('h2', {}, 'Nachher'),
-      h('div', { class: 'row' }, fld('Datum', doneDate), fld('Bewertung', rate)),
-      fld('Wie war es?', bind(h('textarea', {}), () => e.done.note, (v) => { e.done.note = v; })),
-      h('p', { class: 'small muted' }, 'Die tatsächlich gefahrene Strecke lädst du oben bei den Strecken mit der Auswahl „Tatsächlich gefahren“ hoch.'));
 
     const saveBtn = h('button', { class: 'btn primary', type: 'button' }, 'Speichern');
     saveBtn.onclick = () => save(saveBtn);
@@ -1377,7 +1480,7 @@ const driveInfo = h('div', { class: 'small' }, e.drive ? `Anfahrt ab ${state.dat
       fld('Kurzbeschreibung', bind(h('textarea', { style: { minHeight: '4rem' } }), () => e.summary, (v) => { e.summary = v; })),
       placeBox,
       h('div', { class: 'section' }, h('h2', {}, isZiel ? 'Tourenvorrat (GPX-Dateien)' : 'Strecken'),
-        h('div', { class: 'fld' }, h('div', { class: 'lbl' }, isZiel ? 'GPX-Dateien hinzufügen (auch mehrere auf einmal, auch per Ziehen)' : 'GPX-Datei hinzufügen'), isZiel ? tourTypeSel : kindSel, gpxInput),
+        h('div', { class: 'fld' }, h('div', { class: 'lbl' }, isZiel ? 'GPX-Dateien hinzufügen (auch mehrere auf einmal, auch per Ziehen)' : 'GPX-Datei hinzufügen (geplante Strecke; gefahrene Wege trägst du bei „✓ Gefahren“ ein)'), isZiel ? tourTypeSel : null, gpxInput),
         ...trackList, linkBox, tlBox, driveInfo, driveBtn),
       h('div', { class: 'section' }, h('h2', {}, 'Fotos'), photoInput, h('div', { style: { height: '.6rem' } }), photoGrid),
       h('div', { class: 'section' }, h('h2', {}, 'Beste Jahreszeit'), monthChips),
@@ -1386,7 +1489,6 @@ const driveInfo = h('div', { class: 'small' }, e.drive ? `Anfahrt ab ${state.dat
       fld('Packliste', checkTa),
       fieldsBox,
       stayBox,
-      doneBox,
       h('div', { class: 'savebar' }, h('a', { class: 'btn', href: isNew ? '#/' : '#/e/' + e.id }, 'Abbrechen'), delBtn, saveBtn));
 
     function placeMarker() {

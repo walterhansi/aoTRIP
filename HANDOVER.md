@@ -89,3 +89,9 @@ Alfi will die installierte PWA selbst zum Planen nutzen; der lokale Python-Plane
 - Bilder per URL ziehen: Browser darf nur laden, wenn die Quelle CORS erlaubt; sonst Hinweis (Bild speichern und als Datei ziehen). Keine Server-Hilfe mehr.
 - Programm-Updates (durch Claude): `python tools/stamp.py`, dann git commit + push. Die App meldet „Jetzt aktualisieren“.
 - Testen: Mock-GitHub-Server im Scratchpad (`mockgh.py`, localStorage `ar-api` = lokale Mock-Adresse, Test-Token `test-token`), nie echtes Token verwenden.
+
+## FAHRTEN / HISTORIE (23.12.2026)
+- Datenmodell: `e.rides = [{id, date, rating, note}]`; gefahrene Tracks sind normale `e.tracks`-Einträge mit `kind:'gefahren'` und `ride:<rideId>`. Das alte `e.done` entfällt; `migrateRides(e)` wandelt es beim Laden (und im Editor) in eine erste Fahrt um und hängt vorhandene gefahrene Tracks daran.
+- Detail: Block „Fahrten“ (`ridesBlock`) direkt unter den Kennzahlen, neueste zuerst, Knopf „✓ Gefahren“ (nur mit Token) öffnet `rideDialog` (Datum heute, Bewertung, Kommentar, mehrere GPX; Datum wird aus dem ersten `<time>` der GPX vorgeschlagen, solange man es nicht selbst ändert). „Ändern“ im selben Dialog (inkl. Track nachtragen/entfernen, Fahrt löschen). „Auf Karte“ klickt den passenden Track-Tab.
+- Im Bearbeiten-Formular gibt es „Nachher“ und die Auswahl „Tatsächlich gefahren“ nicht mehr; GPX dort sind immer geplante Strecken.
+- Status wird NOCH NICHT automatisch gepflegt (Schritt 2: Rhythmus/fällig, Status-Automatik) und es gibt noch keine Erinnerung „Track fehlt“ (Schritt 3).
